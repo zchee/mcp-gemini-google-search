@@ -1,5 +1,5 @@
 {
-  "$schema": "https://www.schemastore.org/claude-code-plugin-manifest.json",
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "mcp-gemini-google-search",
   "version": "0.1.0",
   "description": "Search the web and run citation-rich Deep Research with Gemini through MCP.",

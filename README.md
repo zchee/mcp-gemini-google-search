@@ -16,7 +16,7 @@ This repository ports the behavior of [`yukukotani/mcp-gemini-google-search`](ht
 - Starts Deep Research as a provider-managed background interaction and returns a durable `interaction_id` immediately
 - Returns readable text content plus schema-backed `structuredContent`; failures are readable MCP tool errors rather than opaque protocol errors
 - Formats successful answers and reports as GitHub-flavored Markdown with inline `[n]` markers and a linked `## Sources` list
-- Supports Google AI Studio and Vertex AI
+- Supports Google AI Studio with an API key and Vertex AI with Application Default Credentials
 
 ## Choose a tool
 
@@ -130,9 +130,38 @@ export GOOGLE_CLOUD_LOCATION="global"            # optional, defaults to "global
 export GEMINI_MODEL="gemini-3.1-pro-preview"     # optional
 ```
 
-`GOOGLE_GENAI_USE_VERTEXAI` is treated as enabled when set to one of `1`, `true`, `yes`, or `on` (case-insensitive). `GOOGLE_CLOUD_PROJECT` is required in this mode.
+`GOOGLE_GENAI_USE_VERTEXAI` is treated as enabled when set to one of `1`, `true`, `yes`, or `on` (case-insensitive). `GOOGLE_CLOUD_PROJECT` is required in this mode unless an [Application Default Credentials](#application-default-credentials) file is found and names a project.
 
 If no model is configured, the server defaults to `gemini-3.1-pro-preview`.
+
+### Application Default Credentials
+
+Vertex AI requests are authenticated with [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials) (ADC). When no API key is configured and an ADC file exists, the server selects Vertex AI by itself, so a gcloud login is enough to run it without a key:
+
+```bash
+gcloud auth application-default login
+export GOOGLE_CLOUD_PROJECT="your-gcp-project"   # optional when the credentials name a project
+```
+
+The file is looked up the way [google-auth](https://googleapis.dev/python/google-auth/latest/) does it: the path in `GOOGLE_APPLICATION_CREDENTIALS` when that variable is set, otherwise `application_default_credentials.json` in the gcloud configuration directory — `CLOUDSDK_CONFIG` when set, `~/.config/gcloud` on Linux and macOS, `%APPDATA%\gcloud` on Windows. These two variables belong to google-auth and gcloud and have no `MCP_GEMINI_` variant.
+
+ADC is a Vertex AI credential: the `google-genai` SDK sends it only to Vertex AI, and the Google AI Studio endpoint still needs an API key. Requests authenticated this way are therefore billed to a Google Cloud project. Which backend is selected follows these rules:
+
+- An API key always wins. With `GOOGLE_API_KEY` or `GEMINI_API_KEY` set, the ADC file is ignored unless `GOOGLE_GENAI_USE_VERTEXAI` is enabled.
+- `GOOGLE_GENAI_USE_VERTEXAI` set to a value that is not truthy, such as `false` or `0`, refuses Vertex AI: the ADC file is not used and a missing API key is reported as an error, which names the variable when a file was found and passed over. An empty value counts as unset.
+- Credentials that exist without a file, such as a metadata server on Compute Engine or Cloud Run, are not detected; set `GOOGLE_GENAI_USE_VERTEXAI` and `GOOGLE_CLOUD_PROJECT` for those.
+
+When Vertex AI is selected and a file was found, the server loads it at startup and authenticates with exactly that file, so a file that is unreadable, is not valid JSON or is rejected by google-auth stops the server with an error naming the path instead of failing the first tool call. The error never repeats anything the file contains. A file that parses but holds a wrong value, such as a revoked refresh token, still fails on the first tool call, because nothing is sent to Google at startup. Only the file is read: no `gcloud` command is run, no metadata server is contacted and no token is requested until the first tool call. With Vertex AI selected, a `GOOGLE_APPLICATION_CREDENTIALS` that names no file is a startup error too. With an API key and no `GOOGLE_GENAI_USE_VERTEXAI`, the file is never opened.
+
+The Vertex AI project is the first of these that is set:
+
+1. `GOOGLE_CLOUD_PROJECT`.
+2. The project a service account key file names (`project_id`).
+3. The quota project of the credentials: `GOOGLE_CLOUD_QUOTA_PROJECT` when set, otherwise the `quota_project_id` stored in the file. `gcloud auth application-default login` stores the active gcloud project there, and `gcloud auth application-default set-quota-project` changes it.
+
+The active `gcloud config` project is not consulted, and neither is the project a workload identity federation file could be resolved to, since that takes a network call; set `GOOGLE_CLOUD_PROJECT` for those. When none of the three is set the server exits at startup and names the variable to set.
+
+Credentials that carry a quota project send it as the `x-goog-user-project` header on every request, as other Google clients do. When it differs from the Vertex AI project, quota and billing are attributed to the quota project, which then needs the Vertex AI API enabled. When the credentials carry none, the SDK sends `GOOGLE_GENAI_USER_PROJECT` in that header if the variable is set. A quota project that is not a project name is ignored. With `--logpath`, the log records the credential file, the Vertex AI project, which of the three it came from, and the quota project.
 
 ### Codex dotenv file
 
@@ -145,8 +174,8 @@ At startup the server parses `$CODEX_HOME/.env` — `~/.codex/.env` when `CODEX_
 | `GOOGLE_API_KEY`               | none                            | Google AI Studio key; takes precedence over `GEMINI_API_KEY`. |
 | `GEMINI_API_KEY`               | none                            | Google AI Studio key used when `GOOGLE_API_KEY` is empty.     |
 | `GEMINI_MODEL`                 | `gemini-3.1-pro-preview`        | Model used by `google_search`.                                |
-| `GOOGLE_GENAI_USE_VERTEXAI`    | disabled                        | Selects Vertex AI when set to a recognized truthy value.      |
-| `GOOGLE_CLOUD_PROJECT`         | none                            | Required when Vertex AI is enabled.                           |
+| `GOOGLE_GENAI_USE_VERTEXAI`    | none                            | Truthy selects Vertex AI; another non-empty value refuses it. |
+| `GOOGLE_CLOUD_PROJECT`         | none                            | Vertex AI project; optional when the ADC file names one.      |
 | `GOOGLE_CLOUD_LOCATION`        | `global`                        | Vertex AI location.                                           |
 | `GEMINI_ENABLE_URL_CONTEXT`    | disabled                        | Server default for URL context on `google_search`.            |
 | `GEMINI_ENABLE_CODE_EXECUTION` | disabled                        | Server default for code execution on `google_search`.         |
@@ -158,7 +187,7 @@ Every variable above is also recognized with an `MCP_GEMINI_` prefix — for exa
 
 Precedence resolves per name first, then per source. "Exported variables win" applies to the exact same name: an exported variable beats that name in the dotenv file. Across aliases the namespace always wins — an exported `GOOGLE_API_KEY` loses to an `MCP_GEMINI_GEMINI_API_KEY` set in the dotenv file. The effective order for every setting is `MCP_GEMINI_<NAME>` (exported > dotenv) before `<NAME>` (exported > dotenv).
 
-Before any of that is resolved, a recognized variable whose value is empty, whitespace only, or nothing but a single unexpanded client placeholder such as `${GOOGLE_API_KEY:-}` or `${user_config.GOOGLE_API_KEY}` is removed from the environment. MCP clients disagree here — Claude Code substitutes `${VAR}` in `.mcp.json` and writes an empty string when the source variable is unset, while Codex CLI passes the text through unchanged — and both spellings mean "the host had nothing to give". Dropping them keeps a shared client config additive: a placeholder is never used as a literal API key, and an empty entry never shadows the same name in `$CODEX_HOME/.env`. The rule is deliberately narrow, so a value that merely contains braces, such as `AIza-${literal}-key`, is kept verbatim.
+Before any of that is resolved, a recognized variable whose value is empty, whitespace only, or nothing but a single unexpanded client placeholder such as `${GOOGLE_API_KEY:-}` or `${user_config.GOOGLE_API_KEY}` is removed from the environment. MCP clients disagree here — Claude Code substitutes `${VAR}` in `.mcp.json` and writes an empty string when the source variable is unset, while Codex CLI passes the text through unchanged — and both spellings mean "the host had nothing to give". Dropping them keeps a shared client config additive: a placeholder is never used as a literal API key, and an empty entry never shadows the same name in `$CODEX_HOME/.env`. The rule is deliberately narrow, so a value that merely contains braces, such as `AIza-${literal}-key`, is kept verbatim. `GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_CONFIG` and `GOOGLE_CLOUD_QUOTA_PROJECT` are cleaned the same way, so a placeholder is never taken for a path or for a quota project.
 
 The dotenv file is imported with least privilege: only the configuration names in the table above (and their `MCP_GEMINI_` variants) are read from `$CODEX_HOME/.env`. Every other entry is ignored, `${VAR}` interpolation is not applied, and exporting python-dotenv's `PYTHON_DOTENV_DISABLED=1` disables the import. `CODEX_HOME` and `MCP_GEMINI_CODEX_HOME` are loader inputs rather than importable settings — the path is resolved from the process environment before the file is parsed, so set them as exported variables or in the client's `env` configuration, never inside the dotenv file.
 
@@ -331,6 +360,9 @@ uv run pytest -m benchmark --benchmark-only
 
 # Live API tests (require a real key; deselected by default)
 RUN_LIVE_API=1 GEMINI_API_KEY="your-api-key" uv run pytest -m live
+
+# Live Vertex AI test authenticated only by Application Default Credentials
+RUN_LIVE_API=1 GOOGLE_CLOUD_PROJECT="your-gcp-project" uv run pytest -m live -k adc
 
 # Live Deep Research start/poll/cancel smoke test
 RUN_LIVE_API=1 GEMINI_API_KEY="your-api-key" uv run pytest -m live

@@ -16,13 +16,19 @@
 
 import logging
 import os
+from pathlib import Path
+import sys
 from typing import TYPE_CHECKING
 
+from google.auth import identity_pool, impersonated_credentials
+from google.oauth2 import credentials as user_credentials, service_account
+import orjson
 import pytest
 
 from mcp_gemini_search.config import (
     DEFAULT_LOCATION,
     DEFAULT_MODEL,
+    ENV_CLOUDSDK_CONFIG,
     ENV_CODEX_HOME,
     ENV_GEMINI_API_KEY,
     ENV_GEMINI_DEEP_RESEARCH_AGENT,
@@ -31,6 +37,7 @@ from mcp_gemini_search.config import (
     ENV_GEMINI_MODEL,
     ENV_GEMINI_SERVICE_TIER,
     ENV_GOOGLE_API_KEY,
+    ENV_GOOGLE_APPLICATION_CREDENTIALS,
     ENV_GOOGLE_CLOUD_LOCATION,
     ENV_GOOGLE_CLOUD_PROJECT,
     ENV_GOOGLE_GENAI_USE_VERTEXAI,
@@ -38,14 +45,32 @@ from mcp_gemini_search.config import (
     ServerConfig,
     _first_non_empty,
     _is_enabled,
+    _load_adc_file,
+    find_adc_file,
     load_codex_env,
     load_config_from_env,
     prune_valueless_env,
 )
+from tests._helpers import write_authorized_user_adc, write_service_account_adc
 
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Callable
+
+
+_ADC_FILE = Path("application_default_credentials.json")
+"""A stand-in for a found credential file; ``load_config_from_env`` never opens it."""
+
+_ADC = str(_ADC_FILE)
+
+_MISSING_API_KEY = (
+    '"GOOGLE_API_KEY" or "GEMINI_API_KEY" (or an "MCP_GEMINI_"-prefixed variant) '
+    "environment variable is required when using Google AI Studio"
+)
+_MISSING_VERTEX_PROJECT = (
+    '"GOOGLE_CLOUD_PROJECT" or "MCP_GEMINI_GOOGLE_CLOUD_PROJECT" environment '
+    "variable is required when using Google Vertex AI"
+)
 
 
 @pytest.mark.parametrize(
@@ -295,13 +320,15 @@ def test_load_config_from_env(env: dict[str, str], want: ServerConfig) -> None:
     [
         (
             {},
-            '"GOOGLE_API_KEY" or "GEMINI_API_KEY" (or an "MCP_GEMINI_"-prefixed variant) '
-            "environment variable is required when using Google AI Studio",
+            _MISSING_API_KEY + ", and no Application Default Credentials file was found for Vertex AI",
+        ),
+        (
+            {ENV_GOOGLE_GENAI_USE_VERTEXAI: "false"},
+            _MISSING_API_KEY,
         ),
         (
             {ENV_GOOGLE_GENAI_USE_VERTEXAI: "true"},
-            '"GOOGLE_CLOUD_PROJECT" or "MCP_GEMINI_GOOGLE_CLOUD_PROJECT" environment '
-            "variable is required when using Google Vertex AI",
+            _MISSING_VERTEX_PROJECT,
         ),
         (
             {ENV_GOOGLE_API_KEY: "test-key", ENV_GEMINI_SERVICE_TIER: "turbo"},
@@ -313,12 +340,12 @@ def test_load_config_from_env(env: dict[str, str], want: ServerConfig) -> None:
         ),
         (
             {ENV_PREFIX + ENV_GOOGLE_GENAI_USE_VERTEXAI: "true"},
-            '"GOOGLE_CLOUD_PROJECT" or "MCP_GEMINI_GOOGLE_CLOUD_PROJECT" environment '
-            "variable is required when using Google Vertex AI",
+            _MISSING_VERTEX_PROJECT,
         ),
     ],
     ids=[
         "missing api key",
+        "missing api key with vertex switched off",
         "missing vertex project",
         "invalid service tier",
         "invalid prefixed service tier names prefixed variable",
@@ -334,6 +361,149 @@ def test_load_config_from_env_errors(env: dict[str, str], want_err: str) -> None
     with pytest.raises(ValueError) as exc_info:  # ruff: ignore[pytest-raises-too-broad]
         load_config_from_env(getenv)
     assert str(exc_info.value) == want_err
+
+
+@pytest.mark.parametrize(
+    ("env", "want"),
+    [
+        (
+            {},
+            ServerConfig(model=DEFAULT_MODEL, vertexai=True, location=DEFAULT_LOCATION, credentials_file=_ADC),
+        ),
+        (
+            {ENV_GOOGLE_GENAI_USE_VERTEXAI: "  "},
+            ServerConfig(model=DEFAULT_MODEL, vertexai=True, location=DEFAULT_LOCATION, credentials_file=_ADC),
+        ),
+        (
+            {ENV_GOOGLE_CLOUD_PROJECT: "project-1", ENV_GOOGLE_CLOUD_LOCATION: "us-central1"},
+            ServerConfig(
+                model=DEFAULT_MODEL,
+                vertexai=True,
+                project="project-1",
+                location="us-central1",
+                credentials_file=_ADC,
+            ),
+        ),
+        (
+            {ENV_PREFIX + ENV_GOOGLE_CLOUD_PROJECT: "prefixed-project", ENV_GOOGLE_CLOUD_PROJECT: "project-1"},
+            ServerConfig(
+                model=DEFAULT_MODEL,
+                vertexai=True,
+                project="prefixed-project",
+                location=DEFAULT_LOCATION,
+                credentials_file=_ADC,
+            ),
+        ),
+        (
+            {ENV_GEMINI_API_KEY: "test-key"},
+            ServerConfig(model=DEFAULT_MODEL, api_key="test-key"),
+        ),
+        (
+            {ENV_PREFIX + ENV_GEMINI_API_KEY: "prefixed-key", ENV_GOOGLE_CLOUD_PROJECT: "project-1"},
+            ServerConfig(model=DEFAULT_MODEL, api_key="prefixed-key"),
+        ),
+        (
+            {ENV_GOOGLE_GENAI_USE_VERTEXAI: "true"},
+            ServerConfig(model=DEFAULT_MODEL, vertexai=True, location=DEFAULT_LOCATION, credentials_file=_ADC),
+        ),
+        (
+            {ENV_GOOGLE_GENAI_USE_VERTEXAI: "true", ENV_GEMINI_API_KEY: "test-key"},
+            ServerConfig(model=DEFAULT_MODEL, vertexai=True, location=DEFAULT_LOCATION, credentials_file=_ADC),
+        ),
+        (
+            {ENV_PREFIX + ENV_GOOGLE_GENAI_USE_VERTEXAI: "true", ENV_GOOGLE_GENAI_USE_VERTEXAI: "false"},
+            ServerConfig(model=DEFAULT_MODEL, vertexai=True, location=DEFAULT_LOCATION, credentials_file=_ADC),
+        ),
+        (
+            {ENV_GOOGLE_GENAI_USE_VERTEXAI: "false", ENV_GEMINI_API_KEY: "test-key"},
+            ServerConfig(model=DEFAULT_MODEL, api_key="test-key"),
+        ),
+        (
+            {ENV_GEMINI_MODEL: "gemini-2.0-flash", ENV_GEMINI_ENABLE_URL_CONTEXT: "1", ENV_GEMINI_SERVICE_TIER: "flex"},
+            ServerConfig(
+                model="gemini-2.0-flash",
+                vertexai=True,
+                location=DEFAULT_LOCATION,
+                url_context=True,
+                service_tier="flex",
+                credentials_file=_ADC,
+            ),
+        ),
+    ],
+    ids=[
+        "credential file alone selects vertex and leaves the project to the credentials",
+        "blank vertex switch counts as unset",
+        "project and location from the environment",
+        "prefixed project beats base project",
+        "api key beats the credential file",
+        "prefixed api key beats the credential file even with a project set",
+        "vertex switch no longer needs a project",
+        "vertex switch beats an api key",
+        "prefixed truthy vertex switch beats base falsy",
+        "falsy vertex switch with an api key stays on ai studio",
+        "other settings carry over to the credential file configuration",
+    ],
+)
+def test_load_config_from_env_with_adc_file(env: dict[str, str], want: ServerConfig) -> None:
+    """A found credential file selects Vertex AI only when no API key is configured."""
+    assert load_config_from_env(env.get, _ADC_FILE) == want
+
+
+@pytest.mark.parametrize(
+    ("env", "switch_var"),
+    [
+        ({ENV_GOOGLE_GENAI_USE_VERTEXAI: "false"}, ENV_GOOGLE_GENAI_USE_VERTEXAI),
+        ({ENV_GOOGLE_GENAI_USE_VERTEXAI: "0"}, ENV_GOOGLE_GENAI_USE_VERTEXAI),
+        ({ENV_GOOGLE_GENAI_USE_VERTEXAI: "off"}, ENV_GOOGLE_GENAI_USE_VERTEXAI),
+        ({ENV_GOOGLE_GENAI_USE_VERTEXAI: "no"}, ENV_GOOGLE_GENAI_USE_VERTEXAI),
+        ({ENV_PREFIX + ENV_GOOGLE_GENAI_USE_VERTEXAI: "false"}, ENV_PREFIX + ENV_GOOGLE_GENAI_USE_VERTEXAI),
+        (
+            {ENV_PREFIX + ENV_GOOGLE_GENAI_USE_VERTEXAI: "false", ENV_GOOGLE_GENAI_USE_VERTEXAI: "true"},
+            ENV_PREFIX + ENV_GOOGLE_GENAI_USE_VERTEXAI,
+        ),
+    ],
+    ids=["false", "0", "off", "no", "prefixed false", "prefixed false beats base true"],
+)
+def test_load_config_from_env_falsy_vertex_switch_blocks_adc_file(env: dict[str, str], switch_var: str) -> None:
+    """An explicit refusal of Vertex AI is honored, and the error says which variable kept the file from being used."""
+    with pytest.raises(ValueError) as exc_info:  # ruff: ignore[pytest-raises-too-broad]
+        load_config_from_env(env.get, _ADC_FILE)
+    assert str(exc_info.value) == (
+        f'{_MISSING_API_KEY}, and "{switch_var}" refuses Vertex AI, so the credential file {_ADC} was not used'
+    )
+
+
+def test_load_config_from_env_names_a_dangling_explicit_credentials_path() -> None:
+    """A GOOGLE_APPLICATION_CREDENTIALS that names no file is called out instead of reported as "nothing found"."""
+    env = {ENV_GOOGLE_APPLICATION_CREDENTIALS: "/missing/key.json"}
+
+    with pytest.raises(ValueError) as exc_info:  # ruff: ignore[pytest-raises-too-broad]
+        load_config_from_env(env.get)
+    assert str(exc_info.value) == (
+        f'{_MISSING_API_KEY}, and "GOOGLE_APPLICATION_CREDENTIALS" does not name a file to use for Vertex AI: '
+        "'/missing/key.json'"
+    )
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {ENV_GOOGLE_GENAI_USE_VERTEXAI: "true", ENV_GOOGLE_APPLICATION_CREDENTIALS: "/missing/key.json"},
+        {
+            ENV_GOOGLE_GENAI_USE_VERTEXAI: "true",
+            ENV_GOOGLE_CLOUD_PROJECT: "project-1",
+            ENV_GOOGLE_APPLICATION_CREDENTIALS: "/missing/key.json",
+        },
+    ],
+    ids=["without a project", "with a project"],
+)
+def test_load_config_from_env_vertex_switch_rejects_a_dangling_explicit_credentials_path(env: dict[str, str]) -> None:
+    """Vertex AI with a GOOGLE_APPLICATION_CREDENTIALS that names no file stops at startup, not on the first search."""
+    with pytest.raises(ValueError) as exc_info:  # ruff: ignore[pytest-raises-too-broad]
+        load_config_from_env(env.get)
+    assert str(exc_info.value) == (
+        "\"GOOGLE_APPLICATION_CREDENTIALS\" does not name a file to use for Vertex AI: '/missing/key.json'"
+    )
 
 
 def test_load_config_from_env_tolerates_none_lookups() -> None:
@@ -396,6 +566,637 @@ def test_new_client_vertex_config_resolves_vertex_backend() -> None:
     )
     client = config.new_client()
     assert client.vertexai is True
+
+
+@pytest.mark.usefixtures("isolated_environ")
+def test_find_adc_file_prefers_explicit_credentials_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GOOGLE_APPLICATION_CREDENTIALS outranks the gcloud directory, as it does in google-auth."""
+    explicit = write_authorized_user_adc(tmp_path / "explicit" / "key.json")
+    write_authorized_user_adc(tmp_path / "gcloud" / "application_default_credentials.json")
+    monkeypatch.setenv(ENV_CLOUDSDK_CONFIG, str(tmp_path / "gcloud"))
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(explicit))
+
+    assert find_adc_file() == explicit
+
+
+@pytest.mark.usefixtures("isolated_environ")
+def test_find_adc_file_missing_explicit_path_does_not_fall_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """google-auth fails on a dangling explicit path instead of trying gcloud's file, so neither is reported."""
+    write_authorized_user_adc(tmp_path / "gcloud" / "application_default_credentials.json")
+    monkeypatch.setenv(ENV_CLOUDSDK_CONFIG, str(tmp_path / "gcloud"))
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(tmp_path / "missing.json"))
+
+    assert find_adc_file() is None
+
+
+@pytest.mark.usefixtures("isolated_environ")
+def test_find_adc_file_reads_cloudsdk_config_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relocated gcloud configuration directory is searched for the well-known file name."""
+    adc = write_authorized_user_adc(tmp_path / "application_default_credentials.json")
+    monkeypatch.setenv(ENV_CLOUDSDK_CONFIG, str(tmp_path))
+
+    assert find_adc_file() == adc
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows keeps the gcloud directory under %APPDATA%")
+@pytest.mark.usefixtures("isolated_environ")
+def test_find_adc_file_defaults_to_home_config_gcloud(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without overrides the file gcloud writes under ~/.config/gcloud is found."""
+    adc = write_authorized_user_adc(tmp_path / ".config" / "gcloud" / "application_default_credentials.json")
+    monkeypatch.delenv(ENV_CLOUDSDK_CONFIG)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    assert find_adc_file() == adc
+
+
+@pytest.mark.usefixtures("isolated_environ")
+def test_find_adc_file_ignores_a_directory_with_the_file_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a regular file counts; a directory of that name is not a credential."""
+    (tmp_path / "application_default_credentials.json").mkdir()
+    monkeypatch.setenv(ENV_CLOUDSDK_CONFIG, str(tmp_path))
+
+    assert find_adc_file() is None
+
+
+def test_find_adc_file_returns_none_without_any_file() -> None:
+    """The suite-wide isolation leaves no credential file to find."""
+    assert find_adc_file() is None
+
+
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_takes_project_from_gcloud_login_quota_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The file gcloud writes, found in its own directory with no project configured, is enough on its own.
+
+    A gcloud login file names only a quota project, which becomes the Vertex
+    AI project. ``PATH`` is emptied to show that no ``gcloud`` executable is
+    consulted for it.
+    """
+    write_authorized_user_adc(tmp_path / "application_default_credentials.json", quota_project="quota-project")
+    monkeypatch.setenv(ENV_CLOUDSDK_CONFIG, str(tmp_path))
+    monkeypatch.setenv("PATH", "")
+
+    config = load_config_from_env(os.getenv, find_adc_file())
+    client = config.new_client()
+
+    assert client.vertexai is True
+    assert client._api_client.project == "quota-project"
+    assert client._api_client.location == DEFAULT_LOCATION
+    assert client._api_client.api_key is None
+    credentials = client._api_client._credentials
+    assert isinstance(credentials, user_credentials.Credentials)
+    assert credentials.refresh_token == "test-refresh-token"
+
+
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_quota_project_variable_overrides_the_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """google-auth lets GOOGLE_CLOUD_QUOTA_PROJECT replace the quota project stored in the file."""
+    adc = write_authorized_user_adc(tmp_path / "adc.json", quota_project="quota-project")
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(adc))
+    monkeypatch.setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "env-quota-project")
+
+    client = load_config_from_env(os.getenv, find_adc_file()).new_client()
+
+    assert client._api_client.project == "env-quota-project"
+
+
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_takes_project_from_service_account_adc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A service account key carries its own project, and is scoped for the Cloud APIs it will call."""
+    adc = write_service_account_adc(tmp_path / "sa.json", project_id="sa-project")
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(adc))
+
+    config = load_config_from_env(os.getenv, find_adc_file())
+    client = config.new_client()
+
+    assert client.vertexai is True
+    assert client._api_client.project == "sa-project"
+    credentials = client._api_client._credentials
+    assert isinstance(credentials, service_account.Credentials)
+    assert credentials.service_account_email == "test@sa-project.iam.gserviceaccount.com"
+    assert list(credentials.scopes) == ["https://www.googleapis.com/auth/cloud-platform"]
+
+
+@pytest.mark.parametrize("switch", [None, "true"], ids=["file selected vertex", "vertex switch set"])
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_environment_project_beats_adc_project(
+    switch: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A configured project wins over the file's, and the client still authenticates with that file."""
+    adc = write_authorized_user_adc(tmp_path / "adc.json", quota_project="quota-project")
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(adc))
+    monkeypatch.setenv(ENV_PREFIX + ENV_GOOGLE_CLOUD_PROJECT, "env-project")
+    if switch is not None:
+        monkeypatch.setenv(ENV_GOOGLE_GENAI_USE_VERTEXAI, switch)
+
+    config = load_config_from_env(os.getenv, find_adc_file())
+    client = config.new_client()
+
+    assert client.vertexai is True
+    assert client._api_client.project == "env-project"
+    credentials = client._api_client._credentials
+    assert isinstance(credentials, user_credentials.Credentials)
+    assert credentials.refresh_token == "test-refresh-token"
+
+
+def test_new_client_vertex_without_a_credential_file_leaves_credentials_to_the_sdk() -> None:
+    """With no file found, nothing is loaded up front; the SDK resolves credentials on the first request."""
+    config = ServerConfig(model=DEFAULT_MODEL, vertexai=True, project="project-1", location=DEFAULT_LOCATION)
+
+    client = config.new_client()
+
+    assert client._api_client.project == "project-1"
+    assert client._api_client._credentials is None
+
+
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_logs_the_billed_project_and_where_it_came_from(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The project that will be billed is written to the log, since a quota project is easy to overlook."""
+    adc = write_authorized_user_adc(tmp_path / "adc.json", quota_project="quota-project")
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(adc))
+
+    with caplog.at_level(logging.INFO, logger="mcp_gemini_search"):
+        load_config_from_env(os.getenv, find_adc_file()).new_client()
+
+    assert (
+        "vertex ai project quota-project, from the quota project of the credentials; quota project quota-project"
+        in caplog.text
+    )
+    assert "test-refresh-token" not in caplog.text
+
+
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_adc_without_any_project_names_the_variable_to_set(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A credential file that names no project fails at startup with the variable that fixes it."""
+    adc = write_authorized_user_adc(tmp_path / "adc.json")
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(adc))
+
+    config = load_config_from_env(os.getenv, find_adc_file())
+    with pytest.raises(ValueError) as exc_info:  # ruff: ignore[pytest-raises-too-broad]
+        config.new_client()
+    assert str(exc_info.value) == f"{_MISSING_VERTEX_PROJECT}: {adc} names no project"
+
+
+def _write_text(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+_NOT_USABLE = "load Application Default Credentials: {path} does not hold usable credentials ({error})"
+
+
+@pytest.mark.parametrize(
+    ("write", "want"),
+    [
+        (
+            lambda path: _write_text(path, '{"refresh_token": "leaked-secret"'),
+            "load Application Default Credentials: {path} is not valid JSON",
+        ),
+        (
+            lambda path: _write_text(path, '["leaked-secret"]'),
+            "load Application Default Credentials: {path} does not hold a JSON object",
+        ),
+        (
+            lambda path: write_service_account_adc(path, "sa-project", private_key=["leaked-secret"]),
+            _NOT_USABLE.replace("{error}", "DefaultCredentialsError"),
+        ),
+        (
+            lambda path: write_service_account_adc(path, "sa-project", private_key="leaked-secret"),
+            _NOT_USABLE.replace("{error}", "DefaultCredentialsError"),
+        ),
+        (
+            lambda path: _write_text(path, '{"type": "authorized_user", "client_secret": "leaked-secret"}'),
+            _NOT_USABLE.replace("{error}", "DefaultCredentialsError"),
+        ),
+        (
+            lambda path: _write_text(path, '{"type": {"private_key": "leaked-secret"}}'),
+            _NOT_USABLE.replace("{error}", "DefaultCredentialsError"),
+        ),
+        (
+            lambda path: _write_text(path, '{"type": "leaked-secret"}'),
+            _NOT_USABLE.replace("{error}", "DefaultCredentialsError"),
+        ),
+    ],
+    ids=[
+        "truncated json",
+        "json array instead of an object",
+        "private key given as a list",
+        "private key that is not a pem",
+        "login file missing its fields",
+        "type given as an object",
+        "unknown type",
+    ],
+)
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_broken_adc_file_is_reported_without_its_content(
+    write: Callable[[Path], Path],
+    want: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A broken credential file fails at startup, and nothing the file holds reaches the message, its chain or the log.
+
+    google-auth quotes malformed fields in its own messages and in the cause
+    it attaches -- a private key given as a list and an unknown ``type`` are
+    both echoed whole -- so the message is built from the file path alone and
+    the original exception is not chained in any form.
+    """
+    adc = write(tmp_path / "adc.json")
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(adc))
+
+    config = load_config_from_env(os.getenv, find_adc_file())
+    with caplog.at_level(logging.DEBUG), pytest.raises(ValueError) as exc_info:  # ruff: ignore[pytest-raises-too-broad]
+        config.new_client()
+
+    assert str(exc_info.value) == want.format(path=adc)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
+    assert "leaked-secret" not in caplog.text
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root bypasses file permission bits")
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_unreadable_adc_file_reports_the_os_reason(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A credential file the server may not read is reported with the path and the operating system's reason."""
+    adc = write_authorized_user_adc(tmp_path / "adc.json", quota_project="quota-project")
+    adc.chmod(0o000)
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(adc))
+
+    config = load_config_from_env(os.getenv, find_adc_file())
+    with pytest.raises(ValueError) as exc_info:  # ruff: ignore[pytest-raises-too-broad]
+        config.new_client()
+    assert str(exc_info.value) == f"load Application Default Credentials: cannot read {adc} (Permission denied)"
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda path: _write_text(
+            path,
+            '{"type": "authorized_user", "client_id": "id", "client_secret": "secret", "refresh_token": "token",'
+            ' "quota_project_id": ["leaked-secret"]}',
+        ),
+        lambda path: _write_text(
+            path,
+            '{"type": "authorized_user", "client_id": "id", "client_secret": "secret", "refresh_token": "token",'
+            ' "quota_project_id": 42}',
+        ),
+        lambda path: write_authorized_user_adc(path, quota_project="   "),
+    ],
+    ids=["quota project given as a list", "quota project given as a number", "blank quota project"],
+)
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_ignores_a_project_field_that_is_not_a_name(
+    write: Callable[[Path], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A project field holding anything but a non-blank string counts as absent, and is never logged or sent on."""
+    adc = write(tmp_path / "adc.json")
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(adc))
+
+    config = load_config_from_env(os.getenv, find_adc_file())
+    with caplog.at_level(logging.DEBUG), pytest.raises(ValueError) as exc_info:  # ruff: ignore[pytest-raises-too-broad]
+        config.new_client()
+
+    assert str(exc_info.value) == f"{_MISSING_VERTEX_PROJECT}: {adc} names no project"
+    assert "leaked-secret" not in caplog.text
+
+
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_ignores_a_service_account_project_that_is_not_a_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A service account key whose project field is a list does not start the server on a nonsense project."""
+    adc = write_service_account_adc(tmp_path / "sa.json", project_id="sa-project")
+    info = orjson.loads(adc.read_bytes())
+    info["project_id"] = ["sa-project"]
+    adc.write_bytes(orjson.dumps(info))
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(adc))
+
+    config = load_config_from_env(os.getenv, find_adc_file())
+    with pytest.raises(ValueError, match="names no project"):
+        config.new_client()
+
+
+_LOGIN_FILE_WITH_QUOTA_PROJECT = (
+    '{{"type": "authorized_user", "client_id": "id", "client_secret": "secret", "refresh_token": "token",'
+    ' "quota_project_id": {quota_project}}}'
+)
+
+
+@pytest.mark.parametrize(
+    "quota_project",
+    ['["leaked-secret"]', '{"private_key": "leaked-secret"}', "42", '"  "', '"leaked\\nsecret"'],
+    ids=["list", "object", "number", "blank", "text that is not a project name"],
+)
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_drops_an_unusable_quota_project_from_the_credentials(
+    quota_project: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With a project configured, an unusable quota project in the file must not travel on inside the credentials.
+
+    The SDK reads the quota project off the credentials when the Interactions
+    client is built, and quotes a value it rejects in its own error. Building
+    that client here is what the server does right after ``new_client``.
+    """
+    adc = _write_text(tmp_path / "adc.json", _LOGIN_FILE_WITH_QUOTA_PROJECT.format(quota_project=quota_project))
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(adc))
+    monkeypatch.setenv(ENV_GOOGLE_CLOUD_PROJECT, "project-1")
+    monkeypatch.delenv("GOOGLE_GENAI_USER_PROJECT", raising=False)
+
+    with caplog.at_level(logging.DEBUG):
+        client = load_config_from_env(os.getenv, find_adc_file()).new_client()
+        interactions = client.aio.interactions
+
+    assert client._api_client.project == "project-1"
+    assert client._api_client._credentials is not None
+    assert client._api_client._credentials.quota_project_id is None
+    assert interactions.sdk_configuration.globals.user_project is None
+    assert "leaked" not in caplog.text
+    assert "quota project none" in caplog.text
+
+
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_drops_a_blank_quota_project_variable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blank GOOGLE_CLOUD_QUOTA_PROJECT, which google-auth would apply as given, is not sent as a header value."""
+    adc = write_authorized_user_adc(tmp_path / "adc.json", quota_project="quota-project")
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(adc))
+    monkeypatch.setenv(ENV_GOOGLE_CLOUD_PROJECT, "project-1")
+    monkeypatch.setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "  ")
+    monkeypatch.delenv("GOOGLE_GENAI_USER_PROJECT", raising=False)
+
+    client = load_config_from_env(os.getenv, find_adc_file()).new_client()
+
+    assert client.aio.interactions.sdk_configuration.globals.user_project is None
+
+
+_IMPERSONATION_URL = (
+    "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
+    "test@sa-project.iam.gserviceaccount.com:generateAccessToken"
+)
+
+
+@pytest.mark.parametrize("source_type", ["authorized_user", "external_account_authorized_user"])
+@pytest.mark.parametrize(
+    "quota_project",
+    [["leaked-secret"], {"private_key": "leaked-secret"}, 42, "leaked\nsecret"],
+    ids=["list", "object", "number", "text that is not a project name"],
+)
+def test_load_adc_file_cleans_the_quota_project_of_impersonation_source_credentials(
+    source_type: str,
+    quota_project: object,
+    tmp_path: Path,
+) -> None:
+    """An impersonated service account file carries a second quota project, on the credentials it impersonates with.
+
+    google-auth copies that one into a header of the token request it makes
+    for the first tool call, and the transport quotes a value it rejects, so
+    it must be gone before the credentials are built.
+    """
+    source: dict[str, object] = {
+        "type": source_type,
+        "client_id": "id",
+        "client_secret": "secret",
+        "refresh_token": "token",
+        "quota_project_id": quota_project,
+    }
+    if source_type == "external_account_authorized_user":
+        source |= {
+            "audience": "//iam.googleapis.com/locations/global/workforcePools/pool/providers/provider",
+            "token_url": "https://sts.googleapis.com/v1/oauthtoken",
+            "token_info_url": "https://sts.googleapis.com/v1/introspect",
+        }
+    info = {
+        "type": "impersonated_service_account",
+        "service_account_impersonation_url": _IMPERSONATION_URL,
+        "delegates": [],
+        "source_credentials": source,
+        "quota_project_id": quota_project,
+    }
+    adc = tmp_path / "adc.json"
+    adc.write_bytes(orjson.dumps(info))
+
+    credentials, _ = _load_adc_file(str(adc))
+
+    assert isinstance(credentials, impersonated_credentials.Credentials)
+    assert credentials.quota_project_id is None
+    assert credentials._source_credentials.quota_project_id is None
+
+
+def test_load_adc_file_keeps_a_usable_quota_project_of_impersonation_source_credentials(tmp_path: Path) -> None:
+    """Cleaning leaves real quota projects alone, at both levels of an impersonated service account file."""
+    info = {
+        "type": "impersonated_service_account",
+        "service_account_impersonation_url": _IMPERSONATION_URL,
+        "delegates": [],
+        "source_credentials": {
+            "type": "authorized_user",
+            "client_id": "id",
+            "client_secret": "secret",
+            "refresh_token": "token",
+            "quota_project_id": " source-quota ",
+        },
+        "quota_project_id": "outer-quota",
+    }
+    adc = tmp_path / "adc.json"
+    adc.write_bytes(orjson.dumps(info))
+
+    credentials, _ = _load_adc_file(str(adc))
+
+    assert isinstance(credentials, impersonated_credentials.Credentials)
+    assert credentials.quota_project_id == "outer-quota"
+    assert credentials._source_credentials.quota_project_id == "source-quota"
+
+
+@pytest.mark.skipif(not Path("/dev/fd").is_dir(), reason="needs /dev/fd to count open descriptors")
+def test_load_adc_file_closes_the_descriptor_when_the_path_is_a_directory(tmp_path: Path) -> None:
+    """A directory at the credential path is refused, and refusing it many times leaks no descriptor."""
+    before = len(list(Path("/dev/fd").iterdir()))
+
+    for _ in range(50):
+        with pytest.raises(ValueError, match="not a regular file"):
+            _load_adc_file(str(tmp_path))
+
+    assert len(list(Path("/dev/fd").iterdir())) == before
+
+
+def test_load_adc_file_accepts_a_utf8_byte_order_mark(tmp_path: Path) -> None:
+    """A credential file saved with a byte order mark, as some Windows editors do, still loads."""
+    adc = write_authorized_user_adc(tmp_path / "adc.json", quota_project="quota-project")
+    adc.write_bytes(b"\xef\xbb\xbf" + adc.read_bytes())
+
+    credentials, project = _load_adc_file(str(adc))
+
+    assert isinstance(credentials, user_credentials.Credentials)
+    assert credentials.quota_project_id == "quota-project"
+    assert project == ""
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX only")
+def test_load_adc_file_does_not_block_on_a_fifo(tmp_path: Path) -> None:
+    """A FIFO at the credential path is refused at once instead of hanging startup waiting for a writer."""
+    fifo = tmp_path / "adc.json"
+    os.mkfifo(fifo)
+
+    with pytest.raises(ValueError) as exc_info:  # ruff: ignore[pytest-raises-too-broad]
+        _load_adc_file(str(fifo))
+    assert str(exc_info.value) == f"load Application Default Credentials: cannot read {fifo} (not a regular file)"
+
+
+def test_load_adc_file_refuses_a_file_too_large_to_be_credentials(tmp_path: Path) -> None:
+    """A path that names some large file is refused by size before any of it is read into memory."""
+    big = tmp_path / "adc.json"
+    with big.open("wb") as stream:
+        stream.truncate((1 << 20) + 1)
+
+    with pytest.raises(ValueError) as exc_info:  # ruff: ignore[pytest-raises-too-broad]
+        _load_adc_file(str(big))
+    assert str(exc_info.value) == (
+        f"load Application Default Credentials: cannot read {big} (larger than 1048576 bytes)"
+    )
+
+
+def _write_workload_identity_adc(path: Path) -> Path:
+    """Write a workload identity file whose token source is a closed local port.
+
+    The audience carries a project number, which is what makes google-auth
+    look the project up over the network when it is asked to.
+    """
+    info = {
+        "type": "external_account",
+        "audience": "//iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/pool/providers/p",
+        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+        "token_url": "https://sts.googleapis.com/v1/token",
+        "credential_source": {"url": "http://127.0.0.1:9/subject-token"},
+    }
+    path.write_bytes(orjson.dumps(info))
+    return path
+
+
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_loads_a_workload_identity_file_without_touching_the_network(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loading a workload identity file fetches no token: its token source is unreachable, yet the client builds."""
+    adc = _write_workload_identity_adc(tmp_path / "wif.json")
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(adc))
+    monkeypatch.setenv(ENV_GOOGLE_CLOUD_PROJECT, "project-1")
+
+    client = load_config_from_env(os.getenv, find_adc_file()).new_client()
+
+    assert client._api_client.project == "project-1"
+    credentials = client._api_client._credentials
+    assert isinstance(credentials, identity_pool.Credentials)
+    assert list(credentials.scopes) == ["https://www.googleapis.com/auth/cloud-platform"]
+
+
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_workload_identity_file_needs_a_configured_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The project of a workload identity file is not looked up over the network, so it has to be configured."""
+    adc = _write_workload_identity_adc(tmp_path / "wif.json")
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(adc))
+
+    config = load_config_from_env(os.getenv, find_adc_file())
+    with pytest.raises(ValueError) as exc_info:  # ruff: ignore[pytest-raises-too-broad]
+        config.new_client()
+    assert str(exc_info.value) == f"{_MISSING_VERTEX_PROJECT}: {adc} names no project"
+
+
+@pytest.mark.parametrize(
+    ("quota_project", "want"),
+    [("quota-project", "quota-project"), ("", None)],
+    ids=["quota project in the file", "no quota project"],
+)
+@pytest.mark.usefixtures("isolated_environ")
+def test_new_client_sends_the_quota_project_on_interactions_requests(
+    quota_project: str,
+    want: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The credentials' quota project becomes ``x-goog-user-project`` on Interactions API requests.
+
+    It is separate from the Vertex AI project in the request path: quota and
+    billing go to the quota project even when another project is configured.
+    """
+    adc = write_authorized_user_adc(tmp_path / "adc.json", quota_project=quota_project)
+    monkeypatch.setenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, str(adc))
+    monkeypatch.setenv(ENV_GOOGLE_CLOUD_PROJECT, "project-1")
+    monkeypatch.delenv("GOOGLE_GENAI_USER_PROJECT", raising=False)
+
+    client = load_config_from_env(os.getenv, find_adc_file()).new_client()
+
+    assert client._api_client.project == "project-1"
+    assert client.aio.interactions.sdk_configuration.globals.user_project == want
+
+
+@pytest.mark.parametrize(
+    "name", [ENV_GOOGLE_APPLICATION_CREDENTIALS, ENV_CLOUDSDK_CONFIG, "GOOGLE_CLOUD_QUOTA_PROJECT"]
+)
+@pytest.mark.parametrize(
+    "value", ["", "  ", "${GOOGLE_APPLICATION_CREDENTIALS:-}"], ids=["empty", "blank", "unexpanded"]
+)
+@pytest.mark.usefixtures("isolated_environ")
+def test_prune_valueless_env_drops_valueless_credential_locators(
+    name: str,
+    value: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A valueless locator is removed, so neither this server nor google-auth takes it for a path."""
+    monkeypatch.delenv(ENV_CLOUDSDK_CONFIG)
+    monkeypatch.setenv(name, value)
+
+    assert prune_valueless_env() == (name,)
+    assert name not in os.environ
 
 
 _CLIENT_TEST_VAR = ENV_GEMINI_MODEL

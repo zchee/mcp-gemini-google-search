@@ -18,7 +18,13 @@ import os
 
 import pytest
 
-from mcp_gemini_search.config import CONFIG_ENV_VARS, ENV_CODEX_HOME, ENV_PREFIX
+from mcp_gemini_search.config import (
+    CONFIG_ENV_VARS,
+    ENV_CLOUDSDK_CONFIG,
+    ENV_CODEX_HOME,
+    ENV_GOOGLE_APPLICATION_CREDENTIALS,
+    ENV_PREFIX,
+)
 
 
 @pytest.fixture(
@@ -42,6 +48,21 @@ def _no_client_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setenv(ENV_CODEX_HOME, os.devnull)
     monkeypatch.delenv(ENV_PREFIX + ENV_CODEX_HOME, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_host_adc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hide the developer's Application Default Credentials from every test.
+
+    A file left by ``gcloud auth application-default login`` would otherwise
+    turn each missing-key case into a Vertex AI configuration. The gcloud
+    configuration directory is pointed at a non-directory and the explicit
+    credential path is removed. So is the quota project variable, which
+    google-auth lets override the quota project stored in a credential file.
+    """
+    monkeypatch.setenv(ENV_CLOUDSDK_CONFIG, os.devnull)
+    monkeypatch.delenv(ENV_GOOGLE_APPLICATION_CREDENTIALS, raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_QUOTA_PROJECT", raising=False)
 
 
 @pytest.fixture

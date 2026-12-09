@@ -7,7 +7,15 @@
       ],
       "env": {
         "MCP_GEMINI_GOOGLE_API_KEY": "${user_config.GOOGLE_API_KEY}",
-        "MCP_GEMINI_GEMINI_API_KEY": "${user_config.GEMINI_API_KEY}"
+        "MCP_GEMINI_GEMINI_API_KEY": "${user_config.GEMINI_API_KEY}",
+        "MCP_GEMINI_GEMINI_MODEL": "${user_config.GEMINI_MODEL}",
+        "MCP_GEMINI_GOOGLE_GENAI_USE_VERTEXAI": "${user_config.GOOGLE_GENAI_USE_VERTEXAI}",
+        "MCP_GEMINI_GOOGLE_CLOUD_PROJECT": "${user_config.GOOGLE_CLOUD_PROJECT}",
+        "MCP_GEMINI_GOOGLE_CLOUD_LOCATION": "${user_config.GOOGLE_CLOUD_LOCATION}",
+        "MCP_GEMINI_GEMINI_ENABLE_URL_CONTEXT": "${user_config.GEMINI_ENABLE_URL_CONTEXT}",
+        "MCP_GEMINI_GEMINI_ENABLE_CODE_EXECUTION": "${user_config.GEMINI_ENABLE_CODE_EXECUTION}",
+        "MCP_GEMINI_GEMINI_DEEP_RESEARCH_AGENT": "${user_config.GEMINI_DEEP_RESEARCH_AGENT}",
+        "MCP_GEMINI_GEMINI_SERVICE_TIER": "${user_config.GEMINI_SERVICE_TIER}"
       },
       "env_vars": [
         "GOOGLE_API_KEY",

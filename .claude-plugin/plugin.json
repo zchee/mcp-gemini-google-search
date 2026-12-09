@@ -34,6 +34,46 @@
       "title": "Gemini API key",
       "description": "Google AI Studio API key, used when no Google API key is set. Leave empty to use GEMINI_API_KEY from the shell that launched the client.",
       "sensitive": true
+    },
+    "GEMINI_MODEL": {
+      "type": "string",
+      "title": "Gemini model",
+      "description": "Model used by google_search. Leave empty to use GEMINI_MODEL from the shell that launched the client, or the server default gemini-3.1-pro-preview."
+    },
+    "GOOGLE_GENAI_USE_VERTEXAI": {
+      "type": "string",
+      "title": "Use Vertex AI",
+      "description": "Enter true to call Vertex AI with Application Default Credentials instead of an API key, or false to refuse Vertex AI. Leave empty to use GOOGLE_GENAI_USE_VERTEXAI from the shell that launched the client; when that is unset too, Vertex AI is selected only if no API key is set and a gcloud credential file exists."
+    },
+    "GOOGLE_CLOUD_PROJECT": {
+      "type": "string",
+      "title": "Google Cloud project",
+      "description": "Vertex AI project. Leave empty to use GOOGLE_CLOUD_PROJECT from the shell that launched the client, or the project the Application Default Credentials name."
+    },
+    "GOOGLE_CLOUD_LOCATION": {
+      "type": "string",
+      "title": "Google Cloud location",
+      "description": "Vertex AI location. Leave empty to use GOOGLE_CLOUD_LOCATION from the shell that launched the client, or the server default global."
+    },
+    "GEMINI_ENABLE_URL_CONTEXT": {
+      "type": "string",
+      "title": "Enable URL context",
+      "description": "Enter true to let google_search fetch the URLs named in a query by default, or false to turn that off. Leave empty to use GEMINI_ENABLE_URL_CONTEXT from the shell that launched the client; off when that is unset too."
+    },
+    "GEMINI_ENABLE_CODE_EXECUTION": {
+      "type": "string",
+      "title": "Enable code execution",
+      "description": "Enter true to let google_search run Python for computed answers by default, or false to turn that off. Leave empty to use GEMINI_ENABLE_CODE_EXECUTION from the shell that launched the client; off when that is unset too."
+    },
+    "GEMINI_DEEP_RESEARCH_AGENT": {
+      "type": "string",
+      "title": "Deep Research agent",
+      "description": "Agent used by deep_research, such as deep-research-max-preview-04-2026. Leave empty to use GEMINI_DEEP_RESEARCH_AGENT from the shell that launched the client, or the server default deep-research-preview-04-2026."
+    },
+    "GEMINI_SERVICE_TIER": {
+      "type": "string",
+      "title": "Service tier",
+      "description": "Interactions API service tier for both tools: flex, standard or priority. Leave empty to use GEMINI_SERVICE_TIER from the shell that launched the client, or the provider default tier."
     }
   }
 }

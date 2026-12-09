@@ -74,9 +74,11 @@ Or load it for a single session without installing:
 claude --plugin-dir .
 ```
 
-The plugin starts the server with `uvx` from the PyPI release, so `uv` must be on `PATH`. Claude Code asks for the two API keys when the plugin is enabled and keeps a filled value in the OS keychain; leaving both empty falls back to the variables from [Configuration](#configuration) exported in the shell that launches Claude Code.
+The plugin starts the server with `uvx` from the PyPI release, so `uv` must be on `PATH`. Claude Code asks for the plugin's options when the plugin is enabled: one field for every setting in the [Environment reference](#environment-reference) except `CODEX_HOME`, each named after the variable it replaces. All of them are optional. A filled API key is kept in the OS keychain and the other values in `settings.json`; a field left empty falls back to the variable of the same name exported in the shell that launches Claude Code. Change them later from `/plugin`, or pass `--config KEY=value` to `claude plugin install`.
 
-`${user_config.KEY}` resolves to the value stored for that field of the plugin configuration, declared under `userConfig` in `.claude-plugin/plugin.json`; Claude Code also substitutes `${VAR}` and `${VAR:-default}` for ordinary environment variables, and passes the VS Code spelling `${env:GOOGLE_API_KEY}` through as literal text. A field left empty leaves the reference unexpanded, and the server discards it rather than reading it as a key, so the inherited `GOOGLE_API_KEY` or `GEMINI_API_KEY` takes over. Export those two unprefixed names rather than their `MCP_GEMINI_` variants: an `env` entry replaces the inherited variable of the same name, so a shell-exported `MCP_GEMINI_GOOGLE_API_KEY` is overwritten by whatever the `user_config` reference resolves to.
+The on/off settings (`GOOGLE_GENAI_USE_VERTEXAI`, `GEMINI_ENABLE_URL_CONTEXT`, `GEMINI_ENABLE_CODE_EXECUTION`) are text fields that take `true` or `false` rather than toggles. A toggle has no "not set" position, and for these three "not set" has a meaning of its own: it lets the shell variable decide, and for `GOOGLE_GENAI_USE_VERTEXAI` it is also what allows [Application Default Credentials](#application-default-credentials) to select Vertex AI when no API key is configured. No field declares a default for the same reason — the server's own defaults apply when a field and its shell variable are both empty.
+
+`${user_config.KEY}` resolves to the value stored for that field of the plugin configuration, declared under `userConfig` in `.claude-plugin/plugin.json`; Claude Code also substitutes `${VAR}` and `${VAR:-default}` for ordinary environment variables, and passes the VS Code spelling `${env:GOOGLE_API_KEY}` through as literal text. A field left empty reaches the server as an empty string or as the unexpanded reference, depending on the Claude Code release, and the server discards both rather than reading them as a value, so the inherited unprefixed variable — `GOOGLE_API_KEY`, `GEMINI_MODEL` and so on — takes over. Export the unprefixed names rather than their `MCP_GEMINI_` variants: an `env` entry replaces the inherited variable of the same name, so a shell-exported `MCP_GEMINI_GEMINI_MODEL` is overwritten by whatever the `user_config` reference resolves to.
 
 On a cold `uv` cache the first launch downloads the package and its dependencies from PyPI, which on a slow connection can exceed Claude Code's default MCP startup timeout (Claude Code ignores the Codex-only `startup_timeout_sec` field). If the server fails to start once, launch again — the environment is cached — or raise the timeout with `MCP_TIMEOUT=60000 claude`.
 
@@ -94,7 +96,15 @@ Both bundled plugins register the server from the same `.mcp.json` at the reposi
       ],
       "env": {
         "MCP_GEMINI_GOOGLE_API_KEY": "${user_config.GOOGLE_API_KEY}",
-        "MCP_GEMINI_GEMINI_API_KEY": "${user_config.GEMINI_API_KEY}"
+        "MCP_GEMINI_GEMINI_API_KEY": "${user_config.GEMINI_API_KEY}",
+        "MCP_GEMINI_GEMINI_MODEL": "${user_config.GEMINI_MODEL}",
+        "MCP_GEMINI_GOOGLE_GENAI_USE_VERTEXAI": "${user_config.GOOGLE_GENAI_USE_VERTEXAI}",
+        "MCP_GEMINI_GOOGLE_CLOUD_PROJECT": "${user_config.GOOGLE_CLOUD_PROJECT}",
+        "MCP_GEMINI_GOOGLE_CLOUD_LOCATION": "${user_config.GOOGLE_CLOUD_LOCATION}",
+        "MCP_GEMINI_GEMINI_ENABLE_URL_CONTEXT": "${user_config.GEMINI_ENABLE_URL_CONTEXT}",
+        "MCP_GEMINI_GEMINI_ENABLE_CODE_EXECUTION": "${user_config.GEMINI_ENABLE_CODE_EXECUTION}",
+        "MCP_GEMINI_GEMINI_DEEP_RESEARCH_AGENT": "${user_config.GEMINI_DEEP_RESEARCH_AGENT}",
+        "MCP_GEMINI_GEMINI_SERVICE_TIER": "${user_config.GEMINI_SERVICE_TIER}"
       },
       "env_vars": [
         "GOOGLE_API_KEY",
@@ -106,7 +116,7 @@ Both bundled plugins register the server from the same `.mcp.json` at the reposi
 }
 ```
 
-The `env` block fills the server's own `MCP_GEMINI_` namespace from the plugin configuration Claude Code collects when the plugin is enabled, so the key lives in the OS keychain instead of a shell profile. `env_vars` states the same intent in the spelling Codex understands: Codex withholds the host environment from the servers it spawns unless a variable is named there, and it forwards these two under their own names. `startup_timeout_sec` is a Codex-only field that Claude Code ignores.
+The `env` block fills the server's own `MCP_GEMINI_` namespace from the plugin options Claude Code collects when the plugin is enabled, so a key lives in the OS keychain instead of a shell profile. `env_vars` covers the two API keys in the spelling Codex understands: Codex withholds the host environment from the servers it spawns unless a variable is named there, and it forwards these two under their own names. Codex has no plugin options, so its other settings go in `$CODEX_HOME/.env`. `GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_CONFIG` and `GOOGLE_CLOUD_QUOTA_PROJECT` are neither forwarded nor read from that file, so under Codex the credential file is looked up only at gcloud's default location. `startup_timeout_sec` is a Codex-only field that Claude Code ignores.
 
 Codex CLI substitutes neither `${VAR}` nor `${user_config.VAR}` in an MCP `env` table — it passes both entries through verbatim — so the server discards them as unexpanded (see [Environment reference](#environment-reference)) and takes the key from `env_vars`, which means exporting `GOOGLE_API_KEY` or `GEMINI_API_KEY` in the shell that launches Codex is enough. `$CODEX_HOME/.env` (default `~/.codex/.env`) remains the way to keep the key out of the shell altogether; the process environment wins when a name is set in both — see [Codex dotenv file](#codex-dotenv-file).
 

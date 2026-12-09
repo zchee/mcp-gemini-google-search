@@ -36,6 +36,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
     "anyio>=4.16.0",
+    "google-auth>=2.63.4",
     "google-genai[aiohttp]>=3.8.0",
     "jsonschema>=4.26.0",
     "mcp-types>=2.3.0",
@@ -56,6 +57,7 @@ mcp-gemini-google-search = "mcp_gemini_search.cli:main"
 
 [dependency-groups]
 dev = [
+    "cryptography>=51.0.1",
     "pytest",
     "pytest-benchmark",
     "ruff",

@@ -35,16 +35,16 @@ requires-python = ">=3.14"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
-    "anyio>=4.15.1",
-    "google-genai[aiohttp]>=2.25.0",
+    "anyio>=4.16.0",
+    "google-genai[aiohttp]>=3.8.0",
     "jsonschema>=4.26.0",
-    "mcp-types>=2.2.0",
-    "mcp>=2.2.0",
+    "mcp-types>=2.3.0",
+    "mcp>=2.3.0",
     "mdformat-gfm>=1.0.0",
     "mdformat>=1.0.0",
-    "orjson>=3.12.0",
-    "python-dotenv>=1.2.3",
-    "uvloop>=0.22.1 ; sys_platform != 'win32'",
+    "orjson>=3.13.0",
+    "python-dotenv>=1.2.4",
+    "uvloop>=0.24.0; sys_platform != 'win32'",
 ]
 
 [project.urls]

@@ -191,11 +191,11 @@ def test_plugin_option_is_an_optional_string_without_a_default(name: str) -> Non
     assert field["description"].strip()
 
 
-def test_only_api_keys_are_sensitive_plugin_options() -> None:
-    """The two keys go to secure storage; the rest are plain settings a user should be able to read back."""
+def test_only_api_keys_and_project_are_sensitive_plugin_options() -> None:
+    """The two keys and the Vertex AI project go to secure storage; the rest are plain settings a user can read back."""
     sensitive = {name for name, field in _plugin_options().items() if field.get("sensitive")}
 
-    assert sensitive == {ENV_GOOGLE_API_KEY, ENV_GEMINI_API_KEY}
+    assert sensitive == {ENV_GOOGLE_API_KEY, ENV_GEMINI_API_KEY, ENV_GOOGLE_CLOUD_PROJECT}
 
 
 @pytest.mark.parametrize(

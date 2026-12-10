@@ -48,7 +48,8 @@
     "GOOGLE_CLOUD_PROJECT": {
       "type": "string",
       "title": "Google Cloud project",
-      "description": "Vertex AI project. Leave empty to use GOOGLE_CLOUD_PROJECT from the shell that launched the client, or the project the Application Default Credentials name."
+      "description": "Vertex AI project. Leave empty to use GOOGLE_CLOUD_PROJECT from the shell that launched the client, or the project the Application Default Credentials name.",
+      "sensitive": true
     },
     "GOOGLE_CLOUD_LOCATION": {
       "type": "string",
